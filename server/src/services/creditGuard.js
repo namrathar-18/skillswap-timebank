@@ -28,3 +28,31 @@ export function buildAdjustmentFilter(userId, amount) {
   }
   return filter;
 }
+
+/**
+ * Credits a member can still promise, once open bookings are accounted for.
+ *
+ * A pending or accepted session is a promise to pay on completion, but nothing
+ * is deducted until it settles. Checking a new booking against the raw balance
+ * therefore approves every request in isolation, and only the first one can
+ * actually settle.
+ *
+ * @param {number} balance current credit balance
+ * @param {number} committed credits owed to bookings that have not settled
+ * @returns {number} may be negative if bookings were made before this check existed
+ */
+export function availableCredits(balance, committed) {
+  return balance - committed;
+}
+
+/**
+ * Whether a member can take on one more booking at `cost` credits.
+ *
+ * @param {number} balance
+ * @param {number} committed
+ * @param {number} cost
+ * @returns {boolean}
+ */
+export function canAfford(balance, committed, cost) {
+  return availableCredits(balance, committed) >= cost;
+}
