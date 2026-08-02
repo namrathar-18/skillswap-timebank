@@ -2,6 +2,7 @@ import Session from '../models/Session.js';
 import Skill from '../models/Skill.js';
 import { asyncHandler } from '../middleware/error.js';
 import { settleSession } from '../services/timebank.js';
+import { SESSION_ACTIONS, resolveAction } from '../services/sessionState.js';
 
 /** Learner requests a session for a skill. Credits are checked but only moved on completion. */
 export const requestSession = asyncHandler(async (req, res) => {
@@ -50,7 +51,13 @@ export const listMySessions = asyncHandler(async (req, res) => {
 
 /** Teacher accepts or declines a pending request. */
 export const respondToSession = asyncHandler(async (req, res) => {
-  const { action } = req.body; // 'accept' | 'decline'
+  const nextStatus = resolveAction(req.body.action);
+  if (!nextStatus) {
+    return res.status(400).json({
+      message: `action must be one of: ${Object.keys(SESSION_ACTIONS).join(', ')}`,
+    });
+  }
+
   const session = await Session.findById(req.params.id);
   if (!session) return res.status(404).json({ message: 'Session not found' });
   if (String(session.teacher) !== String(req.user._id)) {
@@ -60,7 +67,7 @@ export const respondToSession = asyncHandler(async (req, res) => {
     return res.status(400).json({ message: `Session already ${session.status}` });
   }
 
-  session.status = action === 'accept' ? 'accepted' : 'declined';
+  session.status = nextStatus;
   await session.save();
   res.json({ session });
 });
@@ -78,16 +85,33 @@ export const completeSession = asyncHandler(async (req, res) => {
     return res.status(400).json({ message: 'Only accepted sessions can be completed' });
   }
 
-  await settleSession(session);
+  // Claim the session before settling. The status check above and the write
+  // below used to sit either side of an await, so two requests could both pass
+  // it and both transfer credits — minting credits that never existed. A
+  // conditional update makes the transition the thing that decides the winner:
+  // the duplicate matches no document and settles nothing.
+  const claimed = await Session.findOneAndUpdate(
+    { _id: session._id, status: 'accepted' },
+    { status: 'completed' },
+    { new: true }
+  );
+  if (!claimed) {
+    return res.status(400).json({ message: 'Only accepted sessions can be completed' });
+  }
 
-  session.status = 'completed';
-  await session.save();
+  try {
+    await settleSession(session);
+  } catch (err) {
+    // Settlement failed after the claim; hand the session back so it can be retried.
+    await Session.findByIdAndUpdate(session._id, { status: 'accepted' });
+    throw err;
+  }
 
   if (session.skill) {
     await Skill.findByIdAndUpdate(session.skill._id, { $inc: { sessionsCompleted: 1 } });
   }
 
-  res.json({ session, message: 'Session completed and credits transferred' });
+  res.json({ session: claimed, message: 'Session completed and credits transferred' });
 });
 
 export const cancelSession = asyncHandler(async (req, res) => {
