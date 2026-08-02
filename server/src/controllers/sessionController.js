@@ -3,6 +3,7 @@ import Skill from '../models/Skill.js';
 import { asyncHandler } from '../middleware/error.js';
 import { settleSession } from '../services/timebank.js';
 import { SESSION_ACTIONS, resolveAction } from '../services/sessionState.js';
+import { availableCredits, canAfford } from '../services/creditGuard.js';
 
 /** Learner requests a session for a skill. Credits are checked but only moved on completion. */
 export const requestSession = asyncHandler(async (req, res) => {
@@ -13,9 +14,25 @@ export const requestSession = asyncHandler(async (req, res) => {
   if (String(skill.owner) === String(req.user._id)) {
     return res.status(400).json({ message: 'You cannot book your own skill' });
   }
-  if (req.user.credits < skill.creditsPerSession) {
+  // Credits already promised to bookings that haven't settled. A pending or
+  // accepted session is a commitment to pay on completion, but nothing leaves
+  // the balance until it does — so checking each request against the raw
+  // balance approves them all in isolation. A learner with 3 credits could open
+  // any number of 3-credit bookings, and only the first could ever settle; the
+  // rest fail at completion, after the teaching has already happened.
+  const [committed] = await Session.aggregate([
+    { $match: { learner: req.user._id, status: { $in: ['pending', 'accepted'] } } },
+    { $group: { _id: null, total: { $sum: '$credits' } } },
+  ]);
+  const alreadyCommitted = committed?.total ?? 0;
+
+  if (!canAfford(req.user.credits, alreadyCommitted, skill.creditsPerSession)) {
+    const available = availableCredits(req.user.credits, alreadyCommitted);
     return res.status(400).json({
-      message: `You need ${skill.creditsPerSession} credit(s) but only have ${req.user.credits}. Teach a skill to earn more!`,
+      message:
+        `You need ${skill.creditsPerSession} credit(s) and have ${available} available ` +
+        `(${req.user.credits} total, ${alreadyCommitted} committed to open bookings). ` +
+        `Teach a skill to earn more!`,
     });
   }
 
